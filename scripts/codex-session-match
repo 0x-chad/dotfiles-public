@@ -6,6 +6,8 @@
 Prints one line per pane running Codex:  <pane-id> TAB <status> TAB <session-id>
 
   ok        the pane shows this session
+  named     the replies on screen don't settle it, but the footer names a
+            conversation, and exactly one conversation has that name
   subagent  the pane shows a sub-agent; the session is its top parent, the
             one Codex can resume
   empty     no agent replies on screen (a new session, or a menu)
@@ -14,8 +16,10 @@ Prints one line per pane running Codex:  <pane-id> TAB <status> TAB <session-id>
 Codex runs sessions in a shared background server, so a pane's session id is
 neither on its command line nor in its open files. What a pane does show is
 the agent's replies. The last of those lines are looked up in the replies
-saved in every session; the one session they come from is the pane's. Nothing
-is guessed: no single match is "unknown".
+saved in every session; the one session they come from is the pane's. When
+the screen holds no reply to match (a run of tool output), the name Codex
+shows in the footer is looked up instead, if no other conversation shares it.
+Nothing is guessed: no single match is "unknown".
 
 Each session's replies are cached in ~/.cache/codex-session-match.json and
 read again only when its file changes.
@@ -30,6 +34,7 @@ import sys
 
 HOME = os.path.expanduser("~")
 STATE_DB = os.path.join(HOME, ".codex/state_5.sqlite")
+SESSION_INDEX = os.path.join(HOME, ".codex/session_index.jsonl")
 CACHE = os.path.join(HOME, ".cache/codex-session-match.json")
 SCREEN_LINES = 12      # agent lines taken from the bottom of the screen
 MIN_CHARS = 30         # letters and digits a line needs to be distinctive
@@ -50,9 +55,13 @@ def norm(text):
 
 
 def screen(pane):
-    lines = []
+    """The agent's lines on screen; none until the agent has written anything
+    (its output starts with "•"), so a new session's banner and tips, or the
+    shell line that started it, never count as replies."""
+    lines, agent = [], False
     for line in sh("tmux", "capture-pane", "-p", "-t", pane, "-S", "-120").splitlines():
         s = line.strip()
+        agent = agent or s.startswith("•")
         if not s or s.startswith("›") or "for shortcuts" in s or "for agents" in s:
             continue
         if "·" in s and re.match(r"^(gpt|claude|o\d)", s.lower()):
@@ -60,7 +69,7 @@ def screen(pane):
         n = norm(s.lstrip("•-─│└├ "))
         if len(n) >= MIN_CHARS:
             lines.append(n)
-    return lines[-SCREEN_LINES:]
+    return lines[-SCREEN_LINES:] if agent else []
 
 
 def replies(path):
@@ -136,6 +145,38 @@ def runs_codex(pane):
     return False
 
 
+def footer_name(pane):
+    """The conversation name in Codex's footer (model · folder · name), or ""."""
+    for line in reversed(sh("tmux", "capture-pane", "-p", "-t", pane).splitlines()):
+        s = line.strip()
+        if "·" in s and re.match(r"^(gpt|claude|o\d)", s.lower()):
+            parts = [p.strip() for p in s.split("·")]
+            name = parts[2] if len(parts) > 2 else ""
+            return "" if name.startswith(("←", "?")) or name.endswith("…") else name
+    return ""
+
+
+def named():
+    """Conversation ids by their current name, from Codex's session index."""
+    latest = {}
+    try:
+        with open(SESSION_INDEX, errors="replace") as f:
+            for line in f:
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    continue
+                if entry.get("id"):
+                    latest[entry["id"]] = entry.get("thread_name") or ""
+    except OSError:
+        pass
+    ids = collections.defaultdict(set)
+    for sid, name in latest.items():
+        if name:
+            ids[name].add(sid)
+    return ids
+
+
 def main(panes):
     if not os.path.exists(STATE_DB):
         return
@@ -165,6 +206,7 @@ def main(panes):
         return cache[key]
 
     texts = [(sid, text_of(path)) for sid, path in sessions]
+    names = named()
 
     for pane in panes:
         if not runs_codex(pane):
@@ -179,12 +221,17 @@ def main(panes):
             if n:
                 hits[sid] = n
         best = hits.most_common(2)
+        status = "ok"
         if not best or best[0][1] < MIN_HITS or (len(best) > 1 and best[1][1] == best[0][1]):
-            print("%s\tunknown\t" % pane)
-            continue
-        sid = best[0][0]
+            ids = names.get(footer_name(pane), set())
+            if len(ids) != 1:
+                print("%s\tunknown\t" % pane)
+                continue
+            sid, status = next(iter(ids)), "named"
+        else:
+            sid = best[0][0]
         main_sid = top(db, sid)
-        print("%s\t%s\t%s" % (pane, "subagent" if main_sid != sid else "ok", main_sid))
+        print("%s\t%s\t%s" % (pane, "subagent" if main_sid != sid else status, main_sid))
 
     os.makedirs(os.path.dirname(CACHE), exist_ok=True)
     tmp = CACHE + ".tmp"
