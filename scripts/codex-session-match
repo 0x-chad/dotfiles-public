@@ -6,23 +6,24 @@
 Prints one line per pane running Codex:  <pane-id> TAB <status> TAB <session-id>
 
   ok        the pane shows this session
-  named     the replies on screen don't settle it, but the footer names a
-            conversation, and exactly one conversation has that name
   subagent  the pane shows a sub-agent; the session is its top parent, the
             one Codex can resume
-  empty     no agent replies on screen (a new session, or a menu)
-  unknown   the replies on screen don't come from exactly one session
+  empty     the agent hasn't written anything yet (a new session, or a menu)
+  unknown   what's on screen doesn't come from exactly one session
 
 Codex runs sessions in a shared background server, so a pane's session id is
 neither on its command line nor in its open files. What a pane does show is
-the agent's replies. The last of those lines are looked up in the replies
-saved in every session; the one session they come from is the pane's. When
-the screen holds no reply to match (a run of tool output), the name Codex
-shows in the footer is looked up instead, if no other conversation shares it.
-Nothing is guessed: no single match is "unknown".
+the session itself: the agent's replies, the commands it ran and their
+output. The last of those lines are looked up in every saved session.
 
-Each session's replies are cached in ~/.cache/codex-session-match.json and
-read again only when its file changes.
+What an agent wrote, its replies and the commands it ran, decides. Tool output
+counts only when that leaves no single session, because one agent's output
+can hold another's screen (an agent that runs `tmux capture-pane` on another
+window has that window's lines in its own output). Nothing is guessed: no
+single match is "unknown".
+
+Each session's text is cached in ~/.cache/codex-session-match.json and read
+again only when its file changes.
 """
 import collections
 import json
@@ -34,12 +35,21 @@ import sys
 
 HOME = os.path.expanduser("~")
 STATE_DB = os.path.join(HOME, ".codex/state_5.sqlite")
-SESSION_INDEX = os.path.join(HOME, ".codex/session_index.jsonl")
 CACHE = os.path.join(HOME, ".cache/codex-session-match.json")
+CACHE_FORMAT = "v3"    # bump when what's cached per session changes
 SCREEN_LINES = 12      # agent lines taken from the bottom of the screen
 MIN_CHARS = 30         # letters and digits a line needs to be distinctive
 MIN_HITS = 2           # lines that must be found in the winning session
-REPLIES = 40           # latest replies kept per session
+RECORDS = 3000         # latest rollout lines read per session
+# How Codex labels a tool call on screen ("• Ran git status"); the label isn't
+# in the session, the command after it is.
+CALL_LABEL = re.compile(r"^•\s*(Ran|Running|Explored|Exploring|Read|Reading|Search|Searched|"
+                        r"Searching|List|Listed|Called|Calling|Edited|Editing|Added|Deleted|"
+                        r"Updated|Waited|Waiting)\b\s*")
+# Rollout records and the fields holding the text the screen shows.
+AUTHORED = {"function_call": ("arguments",), "custom_tool_call": ("input",),
+            "local_shell_call": ("action",)}
+OUTPUT = {"function_call_output": ("output",), "custom_tool_call_output": ("output",)}
 
 
 def sh(*argv):
@@ -57,7 +67,7 @@ def norm(text):
 def screen(pane):
     """The agent's lines on screen; none until the agent has written anything
     (its output starts with "•"), so a new session's banner and tips, or the
-    shell line that started it, never count as replies."""
+    shell line that started it, never count."""
     lines, agent = [], False
     for line in sh("tmux", "capture-pane", "-p", "-t", pane, "-S", "-120").splitlines():
         s = line.strip()
@@ -66,30 +76,53 @@ def screen(pane):
             continue
         if "·" in s and re.match(r"^(gpt|claude|o\d)", s.lower()):
             continue  # the footer: model · folder · name
-        n = norm(s.lstrip("•-─│└├ "))
+        n = norm(CALL_LABEL.sub("", s).lstrip("•-─│└├ "))
         if len(n) >= MIN_CHARS:
             lines.append(n)
     return lines[-SCREEN_LINES:] if agent else []
 
 
-def replies(path):
-    """Normalized text of a session's latest replies."""
+def strings(value):
+    """Every string inside a JSON value; a string that is itself JSON (tool
+    arguments) is opened too, so its text isn't left escaped."""
+    if isinstance(value, str):
+        if value[:1] in "{[":
+            try:
+                return strings(json.loads(value))
+            except ValueError:
+                pass
+        return [value]
+    if isinstance(value, dict):
+        return [s for v in value.values() for s in strings(v)]
+    if isinstance(value, list):
+        return [s for v in value for s in strings(v)]
+    return []
+
+
+def session_text(path):
+    """Normalized text of a session's latest records: what the agent wrote
+    (replies and the commands it ran), and the output those commands gave."""
     if path.endswith(".zst"):
         raw = sh("zstdcat", "-f", path)
     else:
         with open(path, errors="replace") as f:
             raw = f.read()
-    texts = []
-    for line in raw.splitlines()[-3000:]:
+    wrote, output = [], []
+    for line in raw.splitlines()[-RECORDS:]:
         try:
             payload = json.loads(line).get("payload") or {}
         except (ValueError, AttributeError):
             continue
-        if payload.get("type") == "message" and payload.get("role") == "assistant":
-            texts.append(" ".join(c.get("text", "") for c in payload.get("content", []) if isinstance(c, dict)))
-        elif payload.get("type") == "agent_message":
-            texts.append(payload.get("message", ""))
-    return norm(" ".join(texts[-REPLIES:]))
+        kind = payload.get("type")
+        if kind == "message" and payload.get("role") == "assistant":
+            wrote.append(" ".join(c.get("text", "") for c in payload.get("content", []) if isinstance(c, dict)))
+        elif kind == "agent_message":
+            wrote.append(payload.get("message", ""))
+        elif kind in AUTHORED:
+            wrote += strings({k: payload.get(k) for k in AUTHORED[kind]})
+        elif kind in OUTPUT:
+            output += strings({k: payload.get(k) for k in OUTPUT[kind]})
+    return {"wrote": norm(" ".join(wrote)), "output": norm(" ".join(output))}
 
 
 def open_state():
@@ -145,36 +178,19 @@ def runs_codex(pane):
     return False
 
 
-def footer_name(pane):
-    """The conversation name in Codex's footer (model · folder · name), or ""."""
-    for line in reversed(sh("tmux", "capture-pane", "-p", "-t", pane).splitlines()):
-        s = line.strip()
-        if "·" in s and re.match(r"^(gpt|claude|o\d)", s.lower()):
-            parts = [p.strip() for p in s.split("·")]
-            name = parts[2] if len(parts) > 2 else ""
-            return "" if name.startswith(("←", "?")) or name.endswith("…") else name
-    return ""
-
-
-def named():
-    """Conversation ids by their current name, from Codex's session index."""
-    latest = {}
-    try:
-        with open(SESSION_INDEX, errors="replace") as f:
-            for line in f:
-                try:
-                    entry = json.loads(line)
-                except ValueError:
-                    continue
-                if entry.get("id"):
-                    latest[entry["id"]] = entry.get("thread_name") or ""
-    except OSError:
-        pass
-    ids = collections.defaultdict(set)
-    for sid, name in latest.items():
-        if name:
-            ids[name].add(sid)
-    return ids
+def winner(lines, texts, fields):
+    """The one session holding the most of lines in fields, with at least
+    MIN_HITS of them and no tie; else None."""
+    hits = collections.Counter()
+    for sid, text in texts:
+        body = " ".join(text[f] for f in fields)
+        n = sum(1 for line in lines if line in body)
+        if n:
+            hits[sid] = n
+    best = hits.most_common(2)
+    if not best or best[0][1] < MIN_HITS or (len(best) > 1 and best[1][1] == best[0][1]):
+        return None
+    return best[0][0]
 
 
 def main(panes):
@@ -198,15 +214,14 @@ def main(panes):
         try:
             st = os.stat(path)
         except OSError:
-            return ""
-        key = "%s|%d|%d" % (path, st.st_mtime, st.st_size)
+            return {"wrote": "", "output": ""}
+        key = "%s|%s|%d|%d" % (CACHE_FORMAT, path, st.st_mtime, st.st_size)
         if key not in cache:
-            cache[key] = replies(path)
+            cache[key] = session_text(path)
         fresh[key] = cache[key]
         return cache[key]
 
     texts = [(sid, text_of(path)) for sid, path in sessions]
-    names = named()
 
     for pane in panes:
         if not runs_codex(pane):
@@ -215,23 +230,12 @@ def main(panes):
         if not lines:
             print("%s\tempty\t" % pane)
             continue
-        hits = collections.Counter()
-        for sid, text in texts:
-            n = sum(1 for line in lines if line in text)
-            if n:
-                hits[sid] = n
-        best = hits.most_common(2)
-        status = "ok"
-        if not best or best[0][1] < MIN_HITS or (len(best) > 1 and best[1][1] == best[0][1]):
-            ids = names.get(footer_name(pane), set())
-            if len(ids) != 1:
-                print("%s\tunknown\t" % pane)
-                continue
-            sid, status = next(iter(ids)), "named"
-        else:
-            sid = best[0][0]
+        sid = winner(lines, texts, ("wrote",)) or winner(lines, texts, ("wrote", "output"))
+        if not sid:
+            print("%s\tunknown\t" % pane)
+            continue
         main_sid = top(db, sid)
-        print("%s\t%s\t%s" % (pane, "subagent" if main_sid != sid else status, main_sid))
+        print("%s\t%s\t%s" % (pane, "subagent" if main_sid != sid else "ok", main_sid))
 
     os.makedirs(os.path.dirname(CACHE), exist_ok=True)
     tmp = CACHE + ".tmp"

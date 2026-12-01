@@ -377,7 +377,7 @@ while IFS='|' read -r sess_name win_idx win_name pane_idx pane_pid pane_path pan
     match=$(awk -F'\t' -v p="$pane_id" '$1 == p {print $2 "\t" $3; exit}' "$CODEX_MATCHES")
     match_status=${match%%$'\t'*}
     case "$match_status" in
-      ok|named) session_id=${match#*$'\t'} ;;
+      ok) session_id=${match#*$'\t'} ;;
       subagent) session_id=${match#*$'\t'}; via_subagent=1 ;;
       *)
         # Nothing on screen to match: fall back to the id it was started with.
