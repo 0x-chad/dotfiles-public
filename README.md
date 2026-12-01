@@ -64,6 +64,7 @@ config/
 scripts/              -> ~/scripts/     # User scripts (in PATH)
   osc52-copy                            # tmux clipboard helper
   codex-config-merge                    # merge shared Codex config into the live one (needs uv)
+  codex-model-catalog                   # Codex model catalog plus CLIProxy-only tiers (Ultrafast)
   herdr-agent, herdr-manage             # herdr + tmux integration
   t                                     # tmux session manager
 test-install.sh                         # Installation test

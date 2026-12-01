@@ -1,0 +1,54 @@
+#!/usr/bin/env python3
+"""Write ~/.codex/cliproxy-model-catalog.json: Codex's bundled model catalog
+plus the service tiers CLIProxy offers that the bundled one doesn't list.
+
+config.toml points model_catalog_json at this file, and Codex then offers
+those tiers (GPT-6.2 Sol's Ultrafast is /ultrafast). It is rebuilt from the
+installed Codex, so a Codex update brings its new models along: run this
+again after updating Codex (install.sh does).
+
+  codex-model-catalog [--print]
+"""
+import json
+import os
+import subprocess
+import sys
+
+CODEX_HOME = os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex")
+OUT = os.path.join(CODEX_HOME, "cliproxy-model-catalog.json")
+
+# Tiers CLIProxy advertises beyond the bundled catalog, by model slug.
+EXTRA_TIERS = {
+    "gpt-6.2-sol": [
+        {
+            "description": "The fastest available responses for latency-sensitive work.",
+            "id": "ultrafast",
+            "name": "Ultrafast",
+        },
+    ],
+}
+
+
+def main():
+    raw = subprocess.run(["codex", "debug", "models", "--bundled"],
+                         capture_output=True, text=True, check=True).stdout
+    catalog = json.loads(raw)
+    for model in catalog["models"]:
+        tiers = model.setdefault("service_tiers", [])
+        have = {t.get("id") for t in tiers}
+        tiers.extend(t for t in EXTRA_TIERS.get(model.get("slug"), []) if t["id"] not in have)
+    text = json.dumps(catalog, indent=2) + "\n"
+    if "--print" in sys.argv:
+        sys.stdout.write(text)
+        return
+    os.makedirs(CODEX_HOME, exist_ok=True)
+    tmp = OUT + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(text)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, OUT)
+    print("wrote %s" % OUT)
+
+
+if __name__ == "__main__":
+    main()

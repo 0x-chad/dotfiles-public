@@ -683,6 +683,10 @@ install_codex() {
 
   # Merged, never copied: Codex writes its own state into this file (trusted
   # projects, TUI counters, hook hashes). The merge tool gets tomlkit from uv.
+  # Before the merge: config.toml points at this file, and Codex won't start
+  # without it. Rebuilt from the installed Codex so its new models come along.
+  "$DOTFILES_DIR/scripts/codex-model-catalog" || die "could not build the Codex model catalog"
+
   if [[ -f "$DOTFILES_DIR/config/codex/config.toml" ]]; then
     command -v uv >/dev/null 2>&1 || die "uv is required for the Codex config merge"
     local overlay="${DOTFILES_PRIVATE_DIR:-$HOME/dotfiles-private}/config/codex/config.toml"
