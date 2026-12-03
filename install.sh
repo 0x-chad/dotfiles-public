@@ -488,6 +488,25 @@ install_herdr_core() {
   echo "  Installed crontab boot start"
 }
 
+# BBR instead of CUBIC on Linux servers. CUBIC halves its rate on every lost
+# packet, so a long route that drops even 1% (home ISP to a European data
+# centre) collapses to a few hundred KB/s; BBR paces by measured bandwidth and
+# round-trip time and keeps going. Measured on a Hetzner box over such a route:
+# ~70-300 KB/s with CUBIC, 3-5 MB/s with BBR. It only changes how this machine
+# sends, which is what a terminal session to it mostly is.
+install_tcp_bbr() {
+  echo ""
+  echo "=== TCP congestion control (BBR) ==="
+  [[ "$(uname)" == "Linux" ]] || { echo "  Not Linux, skipped"; return; }
+  echo "tcp_bbr" | run_as_root tee /etc/modules-load.d/bbr.conf >/dev/null
+  printf '%s\n' "net.core.default_qdisc = fq" "net.ipv4.tcp_congestion_control = bbr" \
+    | run_as_root tee /etc/sysctl.d/90-bbr.conf >/dev/null
+  run_as_root modprobe tcp_bbr || die "could not load tcp_bbr"
+  run_as_root sysctl -q -p /etc/sysctl.d/90-bbr.conf || die "could not apply the BBR settings"
+  [[ "$(sysctl -n net.ipv4.tcp_congestion_control)" == "bbr" ]] || die "BBR did not take effect"
+  echo "  BBR on, and set for every boot (new connections use it)"
+}
+
 # muxlight sits between an agent and tmux so the agent's status reaches herdr.
 # Built from source: the repo is public, and the only requirement is Go
 # (ensure_basic_prereqs).
@@ -779,7 +798,7 @@ if has_component "shell" || has_component "tmux" || has_component "scripts"; the
 fi
 has_component "shell"    && install_shell
 has_component "tmux"     && install_tmux
-has_component "scripts"  && { install_scripts; install_herdr_core; install_muxlight; }
+has_component "scripts"  && { install_scripts; install_herdr_core; install_muxlight; install_tcp_bbr; }
 if has_component "tmux" || has_component "scripts"; then
   install_tmux_autosave
 fi
