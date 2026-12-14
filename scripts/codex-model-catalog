@@ -1,11 +1,8 @@
 #!/usr/bin/env python3
-"""Write ~/.codex/cliproxy-model-catalog.json: Codex's bundled model catalog
-plus the service tiers CLIProxy offers that the bundled one doesn't list.
+"""Generate an optional offline catalog from the installed Codex binary.
 
-config.toml points model_catalog_json at this file, and Codex then offers
-those tiers (GPT-6.2 Sol's Ultrafast is /ultrafast). It is rebuilt from the
-installed Codex, so a Codex update brings its new models along: run this
-again after updating Codex (install.sh does).
+The shared Codex config uses the live CLIProxyAPI catalog. Use this file with
+model_catalog_json only when deliberately selecting a static catalog.
 
   codex-model-catalog [--print]
 """
