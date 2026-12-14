@@ -116,12 +116,25 @@ def main() -> int:
         print(f"ERROR: {target_path} is not valid TOML: {exc}", file=sys.stderr)
         return 1
 
+    source_docs = []
     for source_path in sources:
         try:
-            apply(doc, tomlkit.parse(source_path.read_text()))
+            source = tomlkit.parse(source_path.read_text())
+            apply(doc, source)
+            source_docs.append(source)
         except Exception as exc:
             print(f"ERROR: {source_path}: {exc}", file=sys.stderr)
             return 1
+
+    # The generated catalog takes precedence over the live provider catalog.
+    # Retire only the old dotfiles setting, preserving explicit overrides.
+    cliproxy = doc.get("model_providers", {}).get("cliproxy", {})
+    if (
+        cliproxy.get("model_catalog_url")
+        and doc.get("model_catalog_json") == "~/.codex/cliproxy-model-catalog.json"
+        and all("model_catalog_json" not in source for source in source_docs)
+    ):
+        del doc["model_catalog_json"]
 
     rendered = blank_line_before_tables(tomlkit.dumps(doc))
 
@@ -143,8 +156,8 @@ def main() -> int:
                 raise AssertionError(f"{where} not applied: {result[key]!r} != {value!r}")
 
     try:
-        for source_path in sources:
-            verify(expected, tomlkit.parse(source_path.read_text()).unwrap())
+        for source in source_docs:
+            verify(expected, source.unwrap())
     except AssertionError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
